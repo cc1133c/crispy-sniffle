@@ -1,17 +1,19 @@
 # -*- coding: utf-8 -*-
 """绿洲启元官方 API / Wiki 同步器（标准库实现，兼容 Python 3.7+）
 
-数据源（均公开，无需登录）：
-  https://developer.gp.qq.com/api/{family}/list/sorted_list.json   索引
-  https://developer.gp.qq.com/api/{path}.json                      详情
-  https://developer.gp.qq.com/wikieditor/_api/look-Category        Wiki 分类
-  https://developer.gp.qq.com/wikieditor/_api/query-articles?Id=N  Wiki 正文
+[2026-12-04] 更新：官方 API 文档已迁移到新站 /oasisapiweb/，
+旧站 developer.gp.qq.com/api 已停止更新，本脚本改为从新站接口同步：
+
+  POST https://developer.gp.qq.com/user/docssvr/GetTree     文档树
+  POST https://developer.gp.qq.com/user/docssvr/GetDocument 文档正文（Markdown）
+
+Wiki 部分仍沿用旧站 wikieditor 接口。
 
 用法：
   python sync_oasis_docs.py --out <输出目录> --workers 8
-  python sync_oasis_docs.py --out <目录> --families class
   python sync_oasis_docs.py --out <目录> --wiki
   python sync_oasis_docs.py --out <目录> --index-only
+  python sync_oasis_docs.py --out <目录> --force      # 覆盖已存在文件
 """
 
 import argparse
@@ -24,9 +26,13 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-API_BASE = "https://developer.gp.qq.com/api"
-WIKI_BASE = "https://developer.gp.qq.com/wikieditor"
+SITE_BASE = "https://developer.gp.qq.com"
+TREE_URL = SITE_BASE + "/user/docssvr/GetTree"
+DOC_URL = SITE_BASE + "/user/docssvr/GetDocument"
+WIKI_BASE = SITE_BASE + "/wikieditor"
 FAMILIES = ["class", "cppenum", "cppstruct", "globalfunc"]
+# 新站分类 -> 本地目录；其余分类统一放到 和平全局接口/<分类>
+CATEGORY_MAP = {"其它": "Others"}
 
 _fail = []
 
@@ -36,9 +42,10 @@ def log(msg):
     sys.stdout.flush()
 
 
-def quote_url(url):
-    """只对非 ASCII 和空格做编码，保留 URL 结构字符。"""
-    return urllib.parse.quote(url, safe=":/?=&%")
+def safe_name(text):
+    bad = '\\/:*?"<>|\r\n\t'
+    out = "".join("_" if ch in bad else ch for ch in str(text))
+    return out.strip() or "untitled"
 
 
 def fetch_json(url, retries=4, timeout=30):
@@ -55,162 +62,85 @@ def fetch_json(url, retries=4, timeout=30):
     raise last
 
 
-def walk(node, out):
-    """把 {a:{b:{name:path}}} 三层索引摊平成 [(name, path)]。"""
-    if isinstance(node, dict):
-        for key, val in node.items():
-            if isinstance(val, str):
-                out.append((key, val))
-            else:
-                walk(val, out)
-    elif isinstance(node, list):
-        for item in node:
-            walk(item, out)
-
-
-def cell(text):
-    """Markdown 表格单元格转义。"""
-    if text is None:
-        return ""
-    s = str(text)
-    s = s.replace("\r", " ").replace("\n", " ").replace("\t", " ")
-    s = s.replace("|", "\\|")
-    s = " ".join(s.split())
-    return s
-
-
-def class_to_markdown(data, source_path):
-    lines = []
-    name = data.get("Name") or os.path.basename(source_path).replace(".json", "")
-    lines.append("# " + str(name))
-    lines.append("")
-
-    lang = data.get("Language")
-    parents = data.get("Parents")
-    meta = []
-    if parents:
-        if isinstance(parents, list):
-            meta.append("父类：" + ", ".join(str(p) for p in parents))
-        else:
-            meta.append("父类：" + str(parents))
-    if lang:
-        meta.append("语言：" + str(lang))
-    meta.append("来源：" + source_path)
-    lines.append("> " + " ｜ ".join(meta))
-    lines.append("")
-
-    desc = (data.get("Description") or "").strip()
-    if desc:
-        lines.append(desc)
-        lines.append("")
-
-    variables = data.get("Variables") or []
-    if variables:
-        lines.append("## 变量（%d）" % len(variables))
-        lines.append("")
-        lines.append("| 名称 | 类型 | 说明 |")
-        lines.append("| --- | --- | --- |")
-        for var in variables:
-            lines.append("| `%s` | `%s` | %s |" % (
-                cell(var.get("Name")), cell(var.get("Type")), cell(var.get("Description"))))
-        lines.append("")
-
-    functions = data.get("Functions") or []
-    if functions:
-        lines.append("## 函数（%d）" % len(functions))
-        lines.append("")
-        for fn in functions:
-            params = fn.get("Params") or []
-            rets = fn.get("Return") or []
-            sig_params = ", ".join(
-                "%s: %s" % (p.get("Name") or "", p.get("Type") or "") for p in params)
-            sig_return = ", ".join(str(r.get("Type") or "void").strip() for r in rets) or "void"
-            lines.append("### `%s(%s) -> %s`" % (fn.get("Name") or "", sig_params, sig_return))
-            fdesc = (fn.get("Description") or "").strip()
-            if fdesc:
-                lines.append("")
-                lines.append(fdesc)
-            if params:
-                lines.append("")
-                lines.append("| 参数 | 类型 | 说明 |")
-                lines.append("| --- | --- | --- |")
-                for p in params:
-                    lines.append("| `%s` | `%s` | %s |" % (
-                        cell(p.get("Name")), cell(p.get("Type")), cell(p.get("Description"))))
-            if rets:
-                lines.append("")
-                lines.append("返回值：`%s`" % sig_return)
-            lines.append("")
-
-    for key, title in (("Event", "事件"), ("Delegate", "委托")):
-        block = data.get(key)
-        if not block:
-            continue
-        lines.append("## %s" % title)
-        lines.append("")
-        if isinstance(block, list):
-            for item in block:
-                if isinstance(item, dict):
-                    lines.append("- `%s` %s" % (
-                        cell(item.get("Name")), cell(item.get("Description"))))
-                else:
-                    lines.append("- `%s`" % cell(item))
-        else:
-            lines.append(str(block))
-        lines.append("")
-
-    return "\n".join(lines).rstrip() + "\n"
+def post_json(url, payload, retries=4, timeout=30):
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    last = None
+    for i in range(retries):
+        try:
+            req = urllib.request.Request(
+                url, data=body, method="POST",
+                headers={"User-Agent": UA, "Content-Type": "application/json;charset=UTF-8"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+            return json.loads(raw)
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            time.sleep(1.0 * (i + 1))
+    raise last
 
 
 def write_text(path, text):
     parent = os.path.dirname(path)
-    if parent and not os.path.isdir(parent):
-        os.makedirs(parent)
+    if parent:
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except TypeError:  # Python < 3.2 不会走到这里，保留兼容
+            if not os.path.isdir(parent):
+                os.makedirs(parent)
     with open(path, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
 
 
-def normalize_path(src_path, family):
-    """class/detail/XX/Y/Name.json -> class/XX/Y/Name.md"""
-    p = src_path.replace("\\", "/").lstrip("/")
-    if p.endswith(".json"):
-        p = p[:-5]
-    if p.startswith(family + "/detail/"):
-        p = family + "/" + p[len(family + "/detail/"):]
-    return p + ".md"
+def collect_files(nodes, parents, out):
+    """递归收集文件：[(title, path_hash, 分类链)]"""
+    for node in nodes:
+        ntype = node.get("type")
+        if ntype == "file":
+            out.append((node.get("title") or node.get("name"),
+                        node.get("path_hash"), list(parents)))
+        elif node.get("children"):
+            collect_files(node["children"], parents + [node.get("name")], out)
 
 
-def sync_family(family, out_dir, workers, force):
-    log("[%s] 拉取索引 ..." % family)
-    index_url = "%s/%s/list/sorted_list.json" % (API_BASE, family)
-    try:
-        index = fetch_json(index_url)
-    except Exception as exc:  # noqa: BLE001
-        log("[%s] 索引失败：%s" % (family, exc))
-        return 0, 0
+def target_path(out_dir, parents, title):
+    """新站分类映射到本地目录结构。"""
+    if not parents:
+        return os.path.join(out_dir, "docs", "api", "manual", safe_name(title) + ".md")
+    if len(parents) == 1 and parents[0] in CATEGORY_MAP:
+        cats = [CATEGORY_MAP[parents[0]]]
+    else:
+        cats = ["和平全局接口"] + parents
+    return os.path.join(out_dir, "docs", "api", "class", *cats, safe_name(title) + ".md")
 
-    items = []
-    walk(index, items)
-    log("[%s] 索引条目 %d" % (family, len(items)))
 
-    detail_dir = os.path.join(out_dir, "docs", "api", family)
+def sync_api(out_dir, workers, force):
+    log("[api] 拉取新站文档树 ...")
+    tree = post_json(TREE_URL, {"category": "api"})
+    items = tree.get("data", {}).get("items") or []
+    files = []
+    collect_files(items, [], files)
+    log("[api] 文档条目 %d" % len(files))
+
     tasks = []
-    for name, path in items:
-        rel = normalize_path(path, family)
-        target = os.path.join(out_dir, "docs", "api", rel)
+    for title, path_hash, parents in files:
+        if not title or not path_hash:
+            continue
+        target = target_path(out_dir, parents, title)
         if (not force) and os.path.exists(target):
             continue
-        tasks.append((name, path, target))
-    log("[%s] 待下载 %d（已存在 %d）" % (family, len(tasks), len(items) - len(tasks)))
+        tasks.append((title, path_hash, target))
+    log("[api] 待下载 %d（已存在 %d）" % (len(tasks), len(files) - len(tasks)))
 
     ok = 0
     fail = 0
 
     def work(item):
-        name, path, target = item
-        url = "%s/%s" % (API_BASE, path)
-        data = fetch_json(quote_url(url))
-        write_text(target, class_to_markdown(data, path))
+        title, path_hash, target = item
+        data = post_json(DOC_URL, {"category": "api", "path_hash": path_hash})
+        md = (data.get("data") or {}).get("markdown")
+        if not md:
+            raise RuntimeError("接口未返回 markdown")
+        write_text(target, md if md.endswith("\n") else md + "\n")
         return target
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -218,25 +148,25 @@ def sync_family(family, out_dir, workers, force):
         done = 0
         for fut in as_completed(futures):
             done += 1
-            name, path, target = futures[fut]
+            title, path_hash, target = futures[fut]
             try:
                 fut.result()
                 ok += 1
             except Exception as exc:  # noqa: BLE001
                 fail += 1
-                _fail.append((family, path, str(exc)))
-                log("[%s] 失败 %s : %s" % (family, name, exc))
+                _fail.append(("api", title, str(exc)))
+                log("[api] 失败 %s : %s" % (title, exc))
             if done % 100 == 0:
-                log("[%s] 进度 %d/%d" % (family, done, len(tasks)))
+                log("[api] 进度 %d/%d" % (done, len(tasks)))
 
-    log("[%s] 完成 ok=%d fail=%d" % (family, ok, fail))
+    log("[api] 完成 ok=%d fail=%d" % (ok, fail))
     return ok, fail
 
 
 def sync_wiki(out_dir):
     log("[wiki] 拉取分类 ...")
     try:
-        cat = fetch_json("%s/_api/look-Category" % WIKI_BASE)
+        cat = fetch_json(urllib.parse.quote(WIKI_BASE + "/_api/look-Category", safe=":/?=&%"))
     except Exception as exc:  # noqa: BLE001
         log("[wiki] 分类失败：%s" % exc)
         return 0, 0
@@ -281,7 +211,8 @@ def sync_wiki(out_dir):
             ok += 1
             continue
         try:
-            data = fetch_json(quote_url("%s/_api/query-articles?Id=%s" % (WIKI_BASE, item_id)))
+            url = WIKI_BASE + "/_api/query-articles?Id=" + item_id
+            data = fetch_json(urllib.parse.quote(url, safe=":/?=&%"))
             body = ""
             rows = data.get("data") or []
             for row in rows:
@@ -294,12 +225,6 @@ def sync_wiki(out_dir):
             log("[wiki] 失败 %s : %s" % (item_id, exc))
     log("[wiki] 完成 ok=%d fail=%d" % (ok, fail))
     return ok, fail
-
-
-def safe_name(text):
-    bad = '\\/:*?"<>|\r\n\t'
-    out = "".join("_" if ch in bad else ch for ch in str(text))
-    return out.strip() or "untitled"
 
 
 def build_index(out_dir):
@@ -348,7 +273,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", required=True)
     parser.add_argument("--workers", type=int, default=8)
-    parser.add_argument("--families", default=",".join(FAMILIES))
+    parser.add_argument("--families", default="", help="已废弃：新站统一返回全部 API 文档")
     parser.add_argument("--wiki", action="store_true")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--index-only", action="store_true")
@@ -364,10 +289,9 @@ def main():
 
     total_ok = 0
     total_fail = 0
-    for family in [f.strip() for f in args.families.split(",") if f.strip()]:
-        ok, fail = sync_family(family, out_dir, args.workers, args.force)
-        total_ok += ok
-        total_fail += fail
+    ok, fail = sync_api(out_dir, args.workers, args.force)
+    total_ok += ok
+    total_fail += fail
 
     if args.wiki:
         ok, fail = sync_wiki(out_dir)
